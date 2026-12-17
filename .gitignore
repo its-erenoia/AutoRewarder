@@ -1,0 +1,27 @@
+tests/
+cleaner/
+__pycache__/
+dist/
+build/
+
+# Linter / type-checker caches
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# User data, browser profiles, and runtime caches
+config/
+msedgedriver/
+.github/
+.env
+*.exe
+*.db
+*.sqlite
+*.log
+*.pyc
+.DS_Store
+Thumbs.db

@@ -1,0 +1,9 @@
+selenium==4.41.0
+pywebview==6.1
+requests==2.33.1
+pystray==0.19.5
+Pillow==10.4.0
+nlpaug==1.1.11
+keyring==25.6.0
+PyGObject; sys_platform == "linux"
+PySide6; sys_platform == "linux"

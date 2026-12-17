@@ -1,0 +1,55 @@
+{
+  "visual_search": {
+    "box_locators": [
+      ["id", "sb_form_q"],
+      ["css", "form#sb_form input[name='q']"],
+      ["name", "q"]
+    ],
+    "images_tab_locators": [
+      ["xpath", "//nav/ul/li[@id='b-scopeListItem-images']/a"],
+      ["css", "#b-scopeListItem-images a"],
+      ["css", "nav a[href*='/images/search']"],
+      ["css", "header a[href*='/images/search']"]
+    ],
+    "button_locators": [
+      ["id", "sb_sbi"],
+      ["css", "#sbiarea [role='button']"],
+      ["id", "sbi_b"],
+      ["css", "button[aria-label*='image' i]"]
+    ],
+    "panel_selector": "#sb_sbipane, [class*='sbipane']",
+    "input_locators": [
+      ["id", "sb_fileinput"],
+      ["css", "input.fileinput[type='file']"],
+      ["css", "input[type='file'][accept*='image']"]
+    ],
+    "result_url_markers": [
+      "form=sbi",
+      "iss=sbi",
+      "bcid=",
+      "view=detailv2"
+    ]
+  },
+  "daily_tasks": {
+    "dashboard_url": "https://rewards.bing.com",
+    "new_dashboard_url": "https://rewards.bing.com/dashboard",
+    "sections": [
+      ["Daily Set", "mee-rewards-daily-set-item-content .rewards-card-container"],
+      [
+        "More Activities",
+        "mee-rewards-more-activities-card-item .rewards-card-container, mee-rewards-more-activities-card .rewards-card-container"
+      ]
+    ]
+  },
+  "stats": {
+    "balance_selectors": [
+      "mee-rewards-user-status-banner-balance .pointsValue span[aria-label]",
+      "mee-rewards-user-status-banner-balance mee-rewards-counter-animation span",
+      "mee-rewards-user-status-banner-balance .pointsValue",
+      "#balanceToolTipDiv .pointsValue",
+      "a[href=\"/redeem\"] .text-pageHeader",
+      "#fly_id_rc",
+      "#id_rc"
+    ]
+  }
+}
