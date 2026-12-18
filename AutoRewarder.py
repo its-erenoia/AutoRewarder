@@ -53,9 +53,52 @@ if __name__ == "__main__":
         width=680,
         height=840,
         resizable=False,
+        minimized=False,
+        hidden=False,
         background_color="#0b0d12",
     )
     api.set_window(window)  # pass window reference to AutoRewarderAPI for logging
+
+    def _bring_to_front(*_args):
+        """Ensure the window restores and comes to the foreground on launch."""
+        if window is None:
+            return
+        try:
+            window.restore()
+            window.show()
+        except Exception:
+            pass
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                user32 = ctypes.windll.user32
+                hwnd = user32.FindWindowW(None, "AutoRewarder")
+                if hwnd:
+                    SW_RESTORE = 9
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                    user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+        try:
+            # Brief on_top pulse forces Windows to raise the window above others.
+            window.on_top = True
+            import threading
+
+            def _clear_top():
+                try:
+                    window.on_top = False
+                except Exception:
+                    pass
+
+            t = threading.Timer(0.35, _clear_top)
+            t.daemon = True
+            t.start()
+        except Exception:
+            pass
+
+    if window is not None:
+        window.events.shown += _bring_to_front
 
     # Secondary windows (History, Statistics) are independent pywebview windows.
     # pywebview keeps the process alive as long as ANY window is open, so once
@@ -86,6 +129,53 @@ if __name__ == "__main__":
     close_to_tray = api.get_close_to_tray()
 
     allow_exit = {"value": False}
+    tray_ref = {"icon": None}
+
+    def _force_shutdown():
+        """Cleanly tear down active runs, tray, and all webview windows, with a
+        guaranteed exit fallback so Exit works even when minimized or hidden."""
+        import threading
+        import time
+
+        allow_exit["value"] = True
+
+        # Stop any active run / browser in the background so it cannot block exit.
+        def _stop_api():
+            try:
+                api.stop()
+            except Exception:
+                pass
+
+        threading.Thread(target=_stop_api, daemon=True).start()
+
+        # Hide & stop the tray icon first so it disappears immediately.
+        icon_obj = tray_ref.get("icon")
+        if icon_obj is not None:
+            try:
+                icon_obj.visible = False
+            except Exception:
+                pass
+            try:
+                icon_obj.stop()
+            except Exception:
+                pass
+
+        # Destroy all pywebview windows from a daemon thread (off pystray's
+        # Win32 callback thread). On Windows WinForms, hidden or minimized
+        # windows can ignore or stall destroy(), so we also fall back to
+        # os._exit(0) after a short grace period if webview.start() hasn't
+        # returned.
+        def _teardown_and_exit():
+            for w in list(webview.windows):
+                try:
+                    w.destroy()
+                except Exception:
+                    pass
+            # Give webview.start() a brief moment to return cleanly.
+            time.sleep(1.0)
+            os._exit(0)
+
+        threading.Thread(target=_teardown_and_exit, daemon=True).start()
 
     def _install_tray(app_window):
         try:
@@ -105,21 +195,10 @@ if __name__ == "__main__":
             return False
 
         def on_show(icon, item):
-            try:
-                app_window.show()
-            except Exception:
-                pass
+            _bring_to_front()
 
         def on_exit(icon, item):
-            allow_exit["value"] = True
-            try:
-                icon.stop()
-            except Exception:
-                pass
-            try:
-                app_window.destroy()
-            except Exception:
-                pass
+            _force_shutdown()
 
         try:
             with Image.open(os.path.join(ASSETS_DIR, "icon.ico")) as img:
@@ -132,13 +211,13 @@ if __name__ == "__main__":
             pystray.MenuItem("Exit", on_exit),
         )
         icon = pystray.Icon("AutoRewarder", image, "AutoRewarder", menu)
+        tray_ref["icon"] = icon
         app_window.events.closing += on_closing
         icon.run_detached()
         return icon
 
     # Install the tray for its side effects (closing handler + detached icon
-    # thread). The returned icon keeps itself alive via run_detached(), so we
-    # don't need to hold a reference here.
+    # thread). The returned icon keeps itself alive via run_detached().
     if close_to_tray:
         _install_tray(window)
 
@@ -148,3 +227,16 @@ if __name__ == "__main__":
     else:
         icon_file = "icon.png"
         webview.start(icon=os.path.join(ASSETS_DIR, icon_file), gui="qt")
+
+    # Ensure tray and process terminate cleanly once the GUI loop ends.
+    if tray_ref["icon"] is not None:
+        try:
+            tray_ref["icon"].visible = False
+            tray_ref["icon"].stop()
+        except Exception:
+            pass
+    try:
+        api.stop()
+    except Exception:
+        pass
+    os._exit(0)
