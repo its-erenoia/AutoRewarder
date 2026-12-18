@@ -1912,6 +1912,8 @@ class AutoRewarderAPI(OSSchedulerMixin):
             error_msg = str(e).lower()
             if (
                 "target window already closed" in error_msg
+                or "target page, context or browser has been closed" in error_msg
+                or "browser has been closed" in error_msg
                 or "disconnected" in error_msg
                 or "not reachable" in error_msg
             ):
