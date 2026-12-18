@@ -7,6 +7,8 @@ is_windows = sys.platform == 'win32'
 app_icon = os.path.join('assets', 'icon.ico') if is_windows else os.path.join('assets', 'icon.png')
 
 hidden_imports = [
+    'patchright',
+    'patchright.sync_api',
     'selenium.webdriver.edge.webdriver',
     'pystray',
     'PIL',

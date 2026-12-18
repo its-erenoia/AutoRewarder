@@ -237,3 +237,41 @@ class AccountMetaManager:
         meta["queries_mobile"] = max(0, min(99, int(queries_mobile)))
         meta["queries_visual"] = max(0, min(10, int(queries_visual)))
         self.save_meta(meta)
+
+    def get_behavior_seed(self):
+        """
+        Return this account's persistent random behavioral seed.
+
+        Generated once on first access via `secrets.randbits(63)` and stored in
+        meta.json so every account keeps a distinct, non-overlapping pacing
+        fingerprint without regenerating on every run.
+        """
+        meta = self.get_meta()
+        raw = meta.get("behavior_seed")
+        if isinstance(raw, int) and raw > 0:
+            return raw
+        from ..safety import generate_behavior_seed
+
+        seed = generate_behavior_seed()
+        meta["behavior_seed"] = seed
+        try:
+            self.save_meta(meta)
+        except OSError:
+            pass
+        return seed
+
+    def get_proxy_server(self):
+        """Return optional non-secret proxy server URL stored in meta.json, or ''."""
+        raw = self.get_meta().get("proxy_server")
+        return raw.strip() if isinstance(raw, str) else ""
+
+    def set_proxy_server(self, server):
+        """Persist or clear non-secret proxy server metadata in meta.json."""
+        meta = self.get_meta()
+        cleaned = (server or "").strip() if isinstance(server, str) else ""
+        if cleaned:
+            meta["proxy_server"] = cleaned
+        else:
+            meta.pop("proxy_server", None)
+        self.save_meta(meta)
+        return cleaned

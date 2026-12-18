@@ -449,15 +449,58 @@ class GlobalSettingsManager:
     _KEYRING_SERVICE = "AutoRewarder"
     _KEYRING_LLM_KEY = "llm_api_key"
 
-    def _get_keyring_api_key(self):
-        """Read the LLM API key from the OS credential store, if available."""
+    def get_secret(self, key):
+        """
+        Read a named secret from the OS credential store (Windows Credential
+        Manager / Linux Secret Service) via `keyring`.
+
+        Returns:
+            str | None: Stripped secret string (empty string if unset), or
+            None if the keyring backend itself is unavailable.
+        """
+        secret_key = str(key or "").strip()
+        if not secret_key:
+            return ""
         try:
             import keyring
 
-            val = keyring.get_password(self._KEYRING_SERVICE, self._KEYRING_LLM_KEY)
+            val = keyring.get_password(self._KEYRING_SERVICE, secret_key)
             return str(val or "").strip()
         except Exception:
             return None
+
+    def set_secret(self, key, value):
+        """
+        Store (or delete, when blank) a named secret in the OS credential store.
+
+        Returns:
+            bool: True if keyring handled the secret, False if unavailable.
+        """
+        secret_key = str(key or "").strip()
+        if not secret_key:
+            return False
+        cleaned = str(value or "").strip()
+        try:
+            import keyring
+
+            if cleaned:
+                keyring.set_password(self._KEYRING_SERVICE, secret_key, cleaned)
+            else:
+                try:
+                    keyring.delete_password(self._KEYRING_SERVICE, secret_key)
+                except Exception:
+                    pass
+            return True
+        except Exception:
+            return False
+
+    def delete_secret(self, key):
+        """Remove a named secret from the OS credential store."""
+        return self.set_secret(key, "")
+
+    def _get_keyring_api_key(self):
+        """Read the LLM API key from the OS credential store, if available."""
+        return self.get_secret(self._KEYRING_LLM_KEY)
 
     def _set_keyring_api_key(self, api_key):
         """
@@ -466,23 +509,7 @@ class GlobalSettingsManager:
         Returns:
             bool: True if keyring handled the secret, False to fall back to JSON.
         """
-        try:
-            import keyring
-
-            if api_key:
-                keyring.set_password(
-                    self._KEYRING_SERVICE, self._KEYRING_LLM_KEY, api_key
-                )
-            else:
-                try:
-                    keyring.delete_password(
-                        self._KEYRING_SERVICE, self._KEYRING_LLM_KEY
-                    )
-                except Exception:
-                    pass
-            return True
-        except Exception:
-            return False
+        return self.set_secret(self._KEYRING_LLM_KEY, api_key)
 
     def get_llm_config(self):
         """Return the LLM query-generation config from settings + OS keyring."""
@@ -595,3 +622,26 @@ class GlobalSettingsManager:
         settings["bing_apk_path"] = str(bing_apk_path or "").strip()
         settings["bing_apk_url"] = str(bing_apk_url or "").strip()
         self.save_settings(settings)
+
+    # ------------------------------------------------------------------
+    # Browser automation engine selection ("patchright" default | "selenium")
+    # ------------------------------------------------------------------
+
+    SUPPORTED_BROWSER_ENGINES = ("patchright", "selenium")
+
+    def get_browser_engine(self):
+        """Return the active browser engine (defaults to 'patchright')."""
+        val = str(
+            self.get_settings().get("browser_engine") or "patchright"
+        ).strip().lower()
+        return val if val in self.SUPPORTED_BROWSER_ENGINES else "patchright"
+
+    def set_browser_engine(self, engine):
+        """Persist the preferred browser automation engine."""
+        val = str(engine or "patchright").strip().lower()
+        if val not in self.SUPPORTED_BROWSER_ENGINES:
+            val = "patchright"
+        settings = self.settings_for_update()
+        settings["browser_engine"] = val
+        self.save_settings(settings)
+        return val

@@ -262,9 +262,10 @@ function update_run_all_button_label() {
   const selectedCount = ready.filter(a => selectedAccountIds.has(a.id)).length;
 
   const startBtn = document.getElementById('start_btn');
+  const dqBtn = document.getElementById('desktop_quest_btn');
+  const busy = driverWarmingUp || balanceFetching;
   if (startBtn && !isRunningBatch && !startBtn.dataset.running) {
     const lbl = startBtn.querySelector('.btn-label');
-    const busy = driverWarmingUp || balanceFetching;
     if (busy) {
       startBtn.disabled = true;
       if (lbl) lbl.textContent = 'Loading…';
@@ -277,6 +278,19 @@ function update_run_all_button_label() {
     } else {
       startBtn.disabled = false;
       if (lbl) lbl.textContent = `Start run (${selectedCount})`;
+    }
+  }
+  if (dqBtn && !isRunningBatch && !dqBtn.dataset.running) {
+    const dqLbl = dqBtn.querySelector('.btn-label');
+    if (busy || selectedCount === 0) {
+      dqBtn.disabled = true;
+      if (dqLbl) dqLbl.textContent = 'Desktop Quest';
+    } else if (selectedCount === 1) {
+      dqBtn.disabled = false;
+      if (dqLbl) dqLbl.textContent = 'Desktop Quest';
+    } else {
+      dqBtn.disabled = false;
+      if (dqLbl) dqLbl.textContent = `Desktop Quest (${selectedCount})`;
     }
   }
 
@@ -349,6 +363,8 @@ async function start_bot() {
   runAllStopRequested = false;
   isRunningBatch = true;
   const btn = document.getElementById('start_btn');
+  const dqBtn = document.getElementById('desktop_quest_btn');
+  if (dqBtn) dqBtn.disabled = true;
   if (btn) {
     btn.dataset.running = '1';
     btn.disabled = true;
@@ -361,6 +377,15 @@ async function start_bot() {
   try {
     for (let i = 0; i < targets.length; i++) {
       if (runAllStopRequested) break;
+      if (i > 0 && pywebview.api.wait_stagger_between_accounts) {
+        if (btn) {
+          const label = btn.querySelector('.btn-label');
+          if (label) label.textContent = `Cooldown ${i}/${targets.length}…`;
+        }
+        show_toast(`Safety cooldown before profile ${i + 1}/${targets.length}…`, 'info');
+        const stagger = await pywebview.api.wait_stagger_between_accounts();
+        if (runAllStopRequested || (stagger && stagger.completed === false)) break;
+      }
       const acc = targets[i];
       runningAccountId = acc.id;
       if (btn) {
@@ -415,6 +440,80 @@ async function start_bot() {
     runningAccountId = null;
     isRunningBatch = false;
     if (btn) delete btn.dataset.running;
+    if (stopBtn) {
+      stopBtn.disabled = true;
+      const stopLabel = stopBtn.querySelector('.stop-label');
+      if (stopLabel) stopLabel.textContent = 'Stop';
+    }
+    update_run_all_button_label();
+    update_status_indicator();
+    refresh_account_ui();
+  }
+}
+
+async function run_desktop_quest_selected() {
+  if (isRunningBatch) return;
+  const targets = (accountsCache || []).filter(a => a.first_setup_done && selectedAccountIds.has(a.id));
+  if (!targets.length) {
+    show_toast('Select at least one ready account first.', 'warning');
+    return;
+  }
+
+  runAllStopRequested = false;
+  isRunningBatch = true;
+  const startBtn = document.getElementById('start_btn');
+  const dqBtn = document.getElementById('desktop_quest_btn');
+  const stopBtn = document.getElementById('stop_btn');
+  if (startBtn) startBtn.disabled = true;
+  if (dqBtn) {
+    dqBtn.dataset.running = '1';
+    dqBtn.disabled = true;
+    const lbl = dqBtn.querySelector('.btn-label');
+    if (lbl) lbl.textContent = targets.length > 1 ? `Desktop Quest 1/${targets.length}…` : 'Running Desktop Quest…';
+  }
+  if (stopBtn) stopBtn.disabled = false;
+
+  try {
+    for (let i = 0; i < targets.length; i++) {
+      if (runAllStopRequested) break;
+      if (i > 0 && pywebview.api.wait_stagger_between_accounts) {
+        if (dqBtn) {
+          const lbl = dqBtn.querySelector('.btn-label');
+          if (lbl) lbl.textContent = `Cooldown ${i}/${targets.length}…`;
+        }
+        show_toast(`Safety cooldown before profile ${i + 1}/${targets.length}…`, 'info');
+        const stagger = await pywebview.api.wait_stagger_between_accounts();
+        if (runAllStopRequested || (stagger && stagger.completed === false)) break;
+      }
+      const acc = targets[i];
+      runningAccountId = acc.id;
+      if (dqBtn) {
+        const lbl = dqBtn.querySelector('.btn-label');
+        if (lbl) lbl.textContent = targets.length > 1 ? `Desktop Quest ${i + 1}/${targets.length}…` : 'Running Desktop Quest…';
+      }
+      if (targets.length > 1) {
+        show_toast(`Desktop Quest ${i + 1}/${targets.length}: ${acc.label || acc.name || acc.id}`, 'info');
+      }
+      if (acc.id !== currentAccountId && pywebview.api.switch_account) {
+        await pywebview.api.switch_account(acc.id, true);
+        currentAccountId = acc.id;
+      }
+      render_account_menu();
+      const activeRow = document.querySelector('#accounts_list .account-row.running');
+      if (activeRow) activeRow.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      update_status_indicator('executing');
+      await pywebview.api.run_desktop_quest_only();
+    }
+    if (!runAllStopRequested) {
+      show_toast(`Desktop Quest finished for ${targets.length} selected account(s).`, 'success');
+    }
+  } catch (err) {
+    console.error('Desktop Quest error:', err);
+    show_toast('Desktop Quest stopped due to an error.', 'error');
+  } finally {
+    runningAccountId = null;
+    isRunningBatch = false;
+    if (dqBtn) delete dqBtn.dataset.running;
     if (stopBtn) {
       stopBtn.disabled = true;
       const stopLabel = stopBtn.querySelector('.stop-label');

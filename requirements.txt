@@ -1,3 +1,4 @@
+patchright==1.64.4
 selenium==4.41.0
 pywebview==6.1
 requests==2.33.1

@@ -827,6 +827,35 @@ input[type="number"]:focus {
   cursor: not-allowed;
 }
 
+.desktop-quest-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 14px;
+  white-space: nowrap;
+  background-color: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.desktop-quest-btn:hover:not(:disabled) {
+  background-color: var(--surface-hover, rgba(255, 255, 255, 0.06));
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.desktop-quest-btn:disabled {
+  color: var(--text-dim);
+  border-color: var(--border-soft);
+  cursor: not-allowed;
+}
+
 /* Status row */
 
 .status-row {

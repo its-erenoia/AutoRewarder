@@ -1,8 +1,8 @@
 """Fast Microsoft Rewards daily search quota auto-detection."""
 
 import math
+import random
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .config import edge_profile_path
 from .accounts import AccountMetaManager
@@ -192,11 +192,15 @@ def _detect_single_unlocked(api, aid, label=None):
     prefix = f"[{label}] " if label else ""
     driver = None
     try:
-        dm = DriverManager(
-            profile_path=edge_profile_path(aid),
-            hide_browser=True,
-            logger=api.log,
-        )
+        if hasattr(api, "_create_driver_manager"):
+            dm = api._create_driver_manager(edge_profile_path(aid), account_id=aid)
+            dm.hide_browser = True
+        else:
+            dm = DriverManager(
+                profile_path=edge_profile_path(aid),
+                hide_browser=True,
+                logger=api.log,
+            )
         driver = dm.setup_driver(headless=True, mobile=False)
         driver.set_script_timeout(15)
 
@@ -292,11 +296,11 @@ def detect_account_quotas(api, account_id=None):
         return _detect_single_unlocked(api, aid)
 
 
-def detect_all_accounts_quotas(api, max_workers=2):
+def detect_all_accounts_quotas(api, max_workers=1):
     """
     Auto-detect and save daily PC & Mobile search limits for every ready
-    account in parallel (up to `max_workers` headless Edge instances at once,
-    each on its own isolated Edge profile), without changing the active UI account.
+    account sequentially (one profile at a time with randomized pauses to
+    prevent parallel multi-account detection), without changing the active UI account.
     """
     if api._run_lock.locked():
         return {"ok": False, "error": "Bot is currently running."}
@@ -313,37 +317,23 @@ def detect_all_accounts_quotas(api, max_workers=2):
 
     current_id = api.account_manager.current_id()
     total = len(ready)
-    workers = max(1, min(int(max_workers or 2), total))
     api.log(
-        f"Auto-detecting daily search limits for all {total} ready profile(s) "
-        f"({workers} parallel worker{'s' if workers > 1 else ''})..."
+        f"Auto-detecting daily search limits for all {total} ready profile(s) sequentially..."
     )
 
     results_by_id = {}
     with api._balance_lock:
-        if workers == 1:
-            acc = ready[0]
+        for idx, acc in enumerate(ready):
             aid = acc["id"]
             label = acc.get("label") or aid
-            r = _detect_single_unlocked(api, aid, label=label) or {}
+            try:
+                r = _detect_single_unlocked(api, aid, label=label) or {}
+            except Exception as e:
+                api.log(f"[WARNING] [{label}] Auto-detect error: {e}")
+                r = {"ok": False, "error": str(e)}
             results_by_id[aid] = (label, r)
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                future_map = {}
-                for acc in ready:
-                    aid = acc["id"]
-                    label = acc.get("label") or aid
-                    fut = pool.submit(_detect_single_unlocked, api, aid, label)
-                    future_map[fut] = (aid, label)
-
-                for fut in as_completed(future_map):
-                    aid, label = future_map[fut]
-                    try:
-                        r = fut.result() or {}
-                    except Exception as e:
-                        api.log(f"[WARNING] [{label}] Auto-detect error: {e}")
-                        r = {"ok": False, "error": str(e)}
-                    results_by_id[aid] = (label, r)
+            if idx + 1 < total:
+                time.sleep(random.uniform(2.0, 4.5))
 
     updated = 0
     results = []

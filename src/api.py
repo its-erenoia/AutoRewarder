@@ -20,6 +20,7 @@ import webbrowser
 
 from .config import (
     APP_DIR,
+    ACCOUNTS_DIR,
     GUI_DIR,
     REPO,
     CURRENT_VERSION,
@@ -37,7 +38,13 @@ from .accounts import (
     AccountMetaManager,
     GlobalSettingsManager,
 )
-from .emulator import DriverManager, HumanBehavior, edge_policy
+from .emulator import (
+    DriverManager,
+    HumanBehavior,
+    PatchrightDriverManager,
+    PatchrightHumanBehavior,
+    edge_policy,
+)
 from .search import (
     HistoryManager,
     SearchEngine,
@@ -49,6 +56,7 @@ from .search import (
     resolve_top_languages,
 )
 from .dailytasks import DailySet
+from .dailytasks.weekly_quest import run_rewards_app_weekly_quest
 from .android import EmulatorManager, BingMobileRunner
 from .stats import (
     StatsManager,
@@ -66,6 +74,8 @@ from .os_scheduler import (
     _normalize_run_time,
 )
 from .quotas import detect_account_quotas, detect_all_accounts_quotas
+from .search.history import get_recent_queries_across_accounts
+from .safety import GlobalRunLock, AccountBehaviorProfile, detect_captcha
 
 # Default min/max delay for normal manual searches, in seconds.
 DEFAULT_SEARCH_DELAY = (4.0, 10.0)
@@ -93,6 +103,8 @@ class AutoRewarderAPI(OSSchedulerMixin):
         self._driver = None
         self.is_driver_loading = False
         self._run_lock = threading.Lock()
+        self._global_run_lock = GlobalRunLock()
+        self._behavior_profile = None
         # Serializes ad-hoc balance scrapes so concurrent refreshes can't open
         # two drivers on the same Edge profile at once.
         self._balance_lock = threading.Lock()
@@ -164,6 +176,111 @@ class AutoRewarderAPI(OSSchedulerMixin):
     # Context lifecycle
     # ------------------------------------------------------------------
 
+    def _resolve_account_proxy(self, account_id=None):
+        """Resolve per-account proxy URL (encrypted keyring first, meta fallback)."""
+        aid = account_id or self.account_manager.current_id()
+        if not aid:
+            return ""
+        secret_proxy = self.global_settings.get_secret(f"proxy:{aid}")
+        if secret_proxy:
+            return secret_proxy.strip()
+        try:
+            meta_mgr = (
+                self.account_meta
+                if (self.account_meta and self.account_meta.account_id == aid)
+                else AccountMetaManager(aid)
+            )
+            return meta_mgr.get_proxy_server()
+        except Exception:
+            return ""
+
+    def get_account_proxy(self, account_id=None):
+        """Return configured proxy URL for the given (or active) account."""
+        return self._resolve_account_proxy(account_id=account_id)
+
+    def set_account_proxy(self, proxy_url, account_id=None):
+        """Save (encrypted in OS keyring) or clear per-account proxy URL."""
+        aid = account_id or self.account_manager.current_id()
+        if not aid:
+            return False
+        cleaned = (proxy_url or "").strip() if isinstance(proxy_url, str) else ""
+        key = f"proxy:{aid}"
+        if cleaned:
+            stored = self.global_settings.set_secret(key, cleaned)
+            meta_mgr = (
+                self.account_meta
+                if (self.account_meta and self.account_meta.account_id == aid)
+                else AccountMetaManager(aid)
+            )
+            # Never persist proxy credentials in plain text meta.json.
+            if stored:
+                meta_mgr.set_proxy_server("")
+            elif "@" not in cleaned:
+                meta_mgr.set_proxy_server(cleaned)
+            else:
+                return False
+        else:
+            self.global_settings.delete_secret(key)
+            meta_mgr = (
+                self.account_meta
+                if (self.account_meta and self.account_meta.account_id == aid)
+                else AccountMetaManager(aid)
+            )
+            meta_mgr.set_proxy_server("")
+
+        if aid == self.account_manager.current_id():
+            profile = edge_profile_path(aid)
+            self.driver_manager = self._create_driver_manager(profile, account_id=aid)
+        return True
+
+    def _create_driver_manager(self, profile_path, account_id=None):
+        """Build Patchright (default) or Selenium driver manager with silent fallback."""
+        engine = self.global_settings.get_browser_engine()
+        proxy_url = self._resolve_account_proxy(account_id=account_id) or None
+        if engine == "patchright":
+            import importlib.util
+
+            if importlib.util.find_spec("patchright") is not None:
+                return PatchrightDriverManager(
+                    profile_path=profile_path,
+                    hide_browser=self.hide_browser,
+                    logger=self.log,
+                    proxy=proxy_url,
+                )
+            self.log(
+                "[WARNING] Patchright package not installed; falling back to Selenium."
+            )
+        return DriverManager(
+            profile_path=profile_path,
+            hide_browser=self.hide_browser,
+            logger=self.log,
+        )
+
+    def get_browser_engine(self):
+        """Return active browser engine ('patchright' or 'selenium')."""
+        return self.global_settings.get_browser_engine()
+
+    def set_browser_engine(self, engine):
+        """Switch browser engine and rebuild the active driver manager."""
+        selected = self.global_settings.set_browser_engine(engine)
+        current_id = self.account_manager.current_id()
+        profile = edge_profile_path(current_id) if current_id else None
+        self.driver_manager = self._create_driver_manager(
+            profile, account_id=current_id
+        )
+        self.log(f"Browser engine switched to: {selected}")
+        return selected
+
+    def _make_human(self, mobile=False):
+        """Build the appropriate HumanBehavior helper for the active driver."""
+        if getattr(self._driver, "engine", None) == "patchright":
+            return PatchrightHumanBehavior(
+                self._driver,
+                mobile=mobile,
+                behavior_profile=self._behavior_profile,
+            )
+        return HumanBehavior(self._driver, show_cursor=True, mobile=mobile)
+
     def _rebuild_account_context(self):
         """(Re)build the per-account managers based on the currently-selected account."""
         current_id = self.account_manager.current_id()
@@ -178,8 +295,8 @@ class AutoRewarderAPI(OSSchedulerMixin):
                 dashboard_variant=self.account_meta.get_dashboard_variant(),
             )
             self.stats = StatsManager(stats_path(current_id), logger=self.log)
-            self.driver_manager = DriverManager(
-                profile_path=profile, hide_browser=self.hide_browser, logger=self.log
+            self.driver_manager = self._create_driver_manager(
+                profile, account_id=current_id
             )
             self.search_engine = SearchEngine(logger=self.log, history=self.history)
             self.mobile_runner = BingMobileRunner(
@@ -190,9 +307,7 @@ class AutoRewarderAPI(OSSchedulerMixin):
             self.history = None
             self.daily_set = None
             self.stats = None
-            self.driver_manager = DriverManager(
-                profile_path=None, hide_browser=self.hide_browser, logger=self.log
-            )
+            self.driver_manager = self._create_driver_manager(None)
             self.search_engine = SearchEngine(logger=self.log, history=None)
             self.mobile_runner = None
 
@@ -1032,6 +1147,69 @@ class AutoRewarderAPI(OSSchedulerMixin):
                     self._webview_window.evaluate_js("enable_start_button()")
             except Exception:
                 pass
+            self._run_lock.release()
+
+    def run_desktop_quest_only(self):
+        """
+        Run only the Microsoft Rewards Desktop App weekly quest (via temporary
+        MSRewards/Desktop CDP User-Agent override) for the currently active account.
+        """
+        if not self._run_lock.acquire(blocking=False):
+            self.log("Bot is already running.")
+            return {"ok": False, "error": "Bot is already running."}
+
+        acquired, holder_info = self._global_run_lock.acquire(
+            self.account_manager.current_id() or ""
+        )
+        if not acquired:
+            self._run_lock.release()
+            self.log(f"[SAFETY] {holder_info}")
+            return {"ok": False, "error": holder_info}
+
+        self._stop_event.clear()
+        try:
+            current = self.account_manager.get_current()
+            label = current["label"] if current else "Account"
+            self.log(f"Starting Desktop App Weekly Quest for '{label}'...")
+
+            self._driver = self.driver_manager.setup_driver(mobile=False)
+            human = self._make_human(mobile=False)
+            ran = run_rewards_app_weekly_quest(
+                self._driver,
+                human,
+                logger=self.log,
+                stop_event=self._stop_event,
+            )
+            if not self._stop_event.is_set():
+                self._try_scrape_balance()
+            if self._stop_event.is_set():
+                self.log("Stopped.")
+            elif ran:
+                self.log(f"Desktop App Weekly Quest completed for '{label}'.")
+            else:
+                self.log(f"Desktop App Weekly Quest check finished for '{label}'.")
+            return {"ok": True, "triggered": bool(ran)}
+        except Exception as e:
+            self.log(f"[WARNING] Desktop App Weekly Quest failed: {e}")
+            return {"ok": False, "error": str(e)}
+        finally:
+            if self._driver is not None:
+                try:
+                    self._driver.quit()
+                except Exception:
+                    pass
+                self._driver = None
+            try:
+                if self.driver_manager:
+                    self.driver_manager.cleanup_profile_cache()
+            except Exception:
+                pass
+            try:
+                if self._webview_window:
+                    self._webview_window.evaluate_js("enable_start_button()")
+            except Exception:
+                pass
+            self._global_run_lock.release()
             self._run_lock.release()
 
     def launch_emulator_for_login(self, account_id=None):
@@ -2350,6 +2528,25 @@ class AutoRewarderAPI(OSSchedulerMixin):
             self.log("[WARNING] A run is already in progress.")
             return
 
+        cur_aid = self.account_manager.current_id() or ""
+        global_acquired, lock_msg = self._global_run_lock.acquire(account_id=cur_aid)
+        if not global_acquired:
+            self._run_lock.release()
+            self.log(f"[WARNING] {lock_msg}")
+            if self._webview_window:
+                try:
+                    self._webview_window.evaluate_js("enable_start_button()")
+                except Exception:
+                    pass
+            return
+
+        # Build per-account behavioral fingerprint from persistent random seed.
+        try:
+            seed = self.account_meta.get_behavior_seed() if self.account_meta else None
+            self._behavior_profile = AccountBehaviorProfile(seed=seed, account_id=cur_aid)
+        except Exception:
+            self._behavior_profile = None
+
         # Reset stop flag before each run so a previous Stop doesn't carry over.
         self._stop_event.clear()
 
@@ -2394,19 +2591,23 @@ class AutoRewarderAPI(OSSchedulerMixin):
                         search_delay_range,
                     )
                 else:
-                    if pc_count > 0 and not self._stop_event.is_set():
+                    phases = (
+                        self._behavior_profile.choose_phase_order(pc_count, mobile_count)
+                        if self._behavior_profile is not None
+                        else [
+                            p
+                            for p in (("pc", pc_count), ("mobile", mobile_count))
+                            if p[1] > 0
+                        ]
+                    )
+                    for phase_kind, phase_count in phases:
+                        if self._stop_event.is_set():
+                            break
+                        is_mobile = phase_kind == "mobile"
                         self._run_phase(
-                            mobile=False,
-                            count=pc_count,
-                            do_daily_set=True,
-                            search_delay_range=search_delay_range,
-                        )
-
-                    if mobile_count > 0 and not self._stop_event.is_set():
-                        self._run_phase(
-                            mobile=True,
-                            count=mobile_count,
-                            do_daily_set=False,
+                            mobile=is_mobile,
+                            count=phase_count,
+                            do_daily_set=not is_mobile,
                             search_delay_range=search_delay_range,
                         )
 
@@ -2441,7 +2642,26 @@ class AutoRewarderAPI(OSSchedulerMixin):
                     self._webview_window.evaluate_js("enable_start_button()")
             except Exception:
                 pass
+            self._global_run_lock.release()
             self._run_lock.release()
+
+    def wait_stagger_between_accounts(self, min_seconds=60.0, max_seconds=120.0):
+        """
+        Interruptible randomized cooldown between consecutive account runs.
+
+        Returns:
+            dict: {"completed": bool, "waited_seconds": float}
+        """
+        self._stop_event.clear()
+        if self._behavior_profile is not None:
+            wait_sec = self._behavior_profile.stagger_seconds(min_seconds, max_seconds)
+        else:
+            wait_sec = round(random.uniform(float(min_seconds), float(max_seconds)), 1)
+        self.log(
+            f"[SAFETY] Staggering next account by {wait_sec:.0f}s to avoid parallel/burst patterns..."
+        )
+        interrupted = self._stop_event.wait(wait_sec)
+        return {"completed": not interrupted, "waited_seconds": wait_sec}
 
     def _try_scrape_balance(self):
         """
@@ -2550,7 +2770,7 @@ class AutoRewarderAPI(OSSchedulerMixin):
         try:
             if run_daily_set:
                 self._daily_set_attempted = True
-                human = HumanBehavior(self._driver, show_cursor=True, mobile=False)
+                human = self._make_human(mobile=False)
                 success = self.daily_set.perform_daily_set(
                     self._driver, human, stop_event=self._stop_event
                 )
@@ -2670,34 +2890,69 @@ class AutoRewarderAPI(OSSchedulerMixin):
                     "using regional trends / static queries."
                 )
 
+        # Cross-account deduplication: avoid repeating queries used by any
+        # account on this machine in the last 7 days.
+        cross_recent = get_recent_queries_across_accounts(ACCOUNTS_DIR, days=7)
+        deduped = []
+        seen_lower = set(cross_recent)
+        for q in queries:
+            key = str(q or "").strip().lower()
+            if key and key not in seen_lower:
+                seen_lower.add(key)
+                deduped.append(q)
+        queries = deduped
+
         if len(queries) >= count:
             return queries[:count]
 
         # Top up with live regional trending topics first before old static list
         if trending:
-            seen = set(queries)
-            trend_extra = [t for t in trending if t not in seen][: count - len(queries)]
+            trend_extra = []
+            for t in trending:
+                key = str(t or "").strip().lower()
+                if key and key not in seen_lower:
+                    seen_lower.add(key)
+                    trend_extra.append(t)
+                if len(queries) + len(trend_extra) >= count:
+                    break
             if trend_extra:
                 queries.extend(trend_extra)
                 if len(queries) >= count:
                     return queries[:count]
 
-        # Top up from the static file, skipping any query already added.
+        # Top up from the static file, skipping any query already used across accounts.
         static = self.search_engine.load_queries_from_json(
-            JSON_FILE_PATH, num_needed=count + len(queries)
+            JSON_FILE_PATH, num_needed=(count + len(queries) + 40)
         )
+        extra = []
+        for q in static:
+            key = str(q or "").strip().lower()
+            if key and key not in seen_lower:
+                seen_lower.add(key)
+                extra.append(q)
+            if len(queries) + len(extra) >= count:
+                break
+
+        # Fallback if the static pool was exhausted by recent history.
+        if len(queries) + len(extra) < count:
+            local_seen = {str(q).strip().lower() for q in queries + extra}
+            for q in static:
+                key = str(q or "").strip().lower()
+                if key and key not in local_seen:
+                    local_seen.add(key)
+                    extra.append(q)
+                if len(queries) + len(extra) >= count:
+                    break
 
         if not queries:
             from .utils import humanize_queries
 
-            return humanize_queries(static, self.log)
+            return humanize_queries(extra[:count], self.log)
 
-        seen = set(queries)
-        extra = [q for q in static if q not in seen][: count - len(queries)]
         self.log(
             f"Topped up with {len(extra)} static queries (total {len(queries) + len(extra)}/{count})."
         )
-        return queries + extra
+        return (queries + extra)[:count]
 
     def _run_visual_search_if_needed(self):
         """
@@ -2899,6 +3154,7 @@ class AutoRewarderAPI(OSSchedulerMixin):
                     mobile=mobile,
                     stop_event=self._stop_event,
                     search_delay_range=search_delay_range,
+                    behavior_profile=self._behavior_profile,
                 )
                 # Tally successful searches against the right platform bucket.
                 bucket = "mobile" if mobile else "pc"
@@ -2908,6 +3164,13 @@ class AutoRewarderAPI(OSSchedulerMixin):
                 """Run the Daily Set if this phase may and it is still due."""
                 nonlocal ran_daily_set
                 if not do_daily_set or self.daily_set is None:
+                    return
+                captcha_hit, captcha_reason = detect_captcha(self._driver)
+                if captcha_hit:
+                    self.log(
+                        f"[CAPTCHA] Security challenge detected before Daily Set ({captcha_reason}) — halting."
+                    )
+                    self._stop_event.set()
                     return
 
                 if not self.global_settings.get_enable_daily_tasks():
@@ -2940,7 +3203,7 @@ class AutoRewarderAPI(OSSchedulerMixin):
                     self.log(
                         "Daily Set not completed today. Starting Daily Set tasks..."
                     )
-                human = HumanBehavior(self._driver, show_cursor=True, mobile=mobile)
+                human = self._make_human(mobile=mobile)
                 success = self.daily_set.perform_daily_set(
                     self._driver, human, stop_event=self._stop_event
                 )
@@ -2971,10 +3234,25 @@ class AutoRewarderAPI(OSSchedulerMixin):
                 run_searches_block()
                 run_daily_set_block()
 
-            # Visual search runs only in PC phase,
+            # Visual search and Rewards App Weekly Quest run only in PC phase,
             # do_daily_set=False in Mobile phase.
             if do_daily_set and not self._stop_event.is_set():
                 self._run_visual_search_if_needed()
+            if (
+                do_daily_set
+                and not self._stop_event.is_set()
+                and self.global_settings.get_enable_daily_tasks()
+            ):
+                try:
+                    if run_rewards_app_weekly_quest(
+                        self._driver,
+                        self._make_human(mobile=mobile),
+                        logger=self.log,
+                        stop_event=self._stop_event,
+                    ):
+                        self._session_counts["quests"] += 1
+                except Exception as e:
+                    self.log(f"[WARNING] Weekly quest check skipped: {e}")
 
             # Scrape the balance from the current page when the Daily Set did not
             # already do it: mobile phase, an already-done day, or a daily-first

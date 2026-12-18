@@ -102,3 +102,52 @@ class HistoryManager:
         history_list = self.get_history()
         history_list.append(new_record)
         self.save_history(history_list)
+
+
+def get_recent_queries_across_accounts(accounts_dir, days=7):
+    """
+    Collect normalized (lowercased, stripped) search queries used across ALL
+    accounts within the last `days` days.
+
+    Used by `_build_queries` to prevent multiple accounts on the same machine
+    from issuing identical search terms.
+    """
+    recent = set()
+    if not accounts_dir or not os.path.isdir(accounts_dir):
+        return recent
+
+    cutoff = datetime.now().date()
+    try:
+        entries = os.listdir(accounts_dir)
+    except OSError:
+        return recent
+
+    for entry in entries:
+        hpath = os.path.join(accounts_dir, entry, "history.json")
+        if not os.path.isfile(hpath):
+            continue
+        try:
+            with open(hpath, "r", encoding="utf-8") as fh:
+                records = json.load(fh)
+        except Exception:
+            continue
+        if not isinstance(records, list):
+            continue
+
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            q = str(rec.get("query") or "").strip()
+            if not q or q == "N/A":
+                continue
+            date_str = str(rec.get("date") or "").strip()
+            if days and date_str:
+                try:
+                    rec_date = datetime.strptime(date_str, "%m-%d-%Y").date()
+                    if (cutoff - rec_date).days > days:
+                        continue
+                except ValueError:
+                    pass
+            recent.add(q.lower())
+
+    return recent

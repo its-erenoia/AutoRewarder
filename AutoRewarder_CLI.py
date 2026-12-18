@@ -416,10 +416,16 @@ def main():
         )
         return
 
-    # Default: iterate every enabled schedule. api._run_lock ensures only one
-    # run executes at a time inside the process.
+    # Default: iterate every enabled schedule sequentially with randomized
+    # stagger pauses between accounts. GlobalRunLock inside api.main() also
+    # prevents cross-process parallel runs.
     ran_any = False
     for acc in accounts:
+        if ran_any:
+            res = api.wait_stagger_between_accounts()
+            if not res.get("completed", True):
+                console_log("Stagger wait interrupted; stopping remaining accounts.")
+                break
         if _run_account(api, acc, force=args.force):
             ran_any = True
     if not ran_any:

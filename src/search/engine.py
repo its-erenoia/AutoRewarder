@@ -241,6 +241,7 @@ class SearchEngine:
         mobile=False,
         stop_event=None,
         search_delay_range=(4.0, 10.0),
+        behavior_profile=None,
     ):
         """
         Perform searches on Bing using Selenium WebDriver with human-like behavior.
@@ -255,25 +256,45 @@ class SearchEngine:
                 coffee break is interrupted immediately.
             search_delay_range (tuple): A tuple specifying the range of delays (min, max)
                 to use for each search.
+            behavior_profile (AccountBehaviorProfile, optional): Per-account seeded
+                behavioral profile that personalizes pacing and coffee breaks.
 
         Returns:
             int: the number of searches that completed successfully (used by
                 the stats layer to record activity for this run).
         """
+        from ..safety import detect_captcha
 
-        human = HumanBehavior(driver, show_cursor=True, mobile=mobile)
+        is_patchright = getattr(driver, "engine", None) == "patchright"
+        if is_patchright:
+            from ..emulator.patchright_human import PatchrightHumanBehavior
 
-        delay_min, delay_max = search_delay_range
+            human = PatchrightHumanBehavior(
+                driver, mobile=mobile, behavior_profile=behavior_profile
+            )
+        else:
+            human = HumanBehavior(driver, show_cursor=True, mobile=mobile)
 
-        next_coffee_break = self.get_coffee_break_count()
+        if behavior_profile is not None:
+            delay_min, delay_max = behavior_profile.scale_delay_range(search_delay_range)
+            next_coffee_break = behavior_profile.next_coffee_break()
+        else:
+            delay_min, delay_max = search_delay_range
+            next_coffee_break = self.get_coffee_break_count()
+
         searches_since_break = 0
         successful = 0
         # Passive in-page cooldown tracking (reads #id_rc on the already-open
         # SERP every 4 searches — no extra tabs, no navigation, no proxy/VPN).
         last_known_balance = None
         cooldown_waits = 0
+        consecutive_errors = 0
+        max_consecutive_errors = 3
 
-        self._log(f"Loaded {len(queries)} queries. Starting searches...")
+        self._log(
+            f"Loaded {len(queries)} queries. Starting searches "
+            f"(delay {delay_min:.1f}-{delay_max:.1f}s)..."
+        )
         self._log(f"Next coffee break after {next_coffee_break} searches.")
 
         for i, query in enumerate(queries):
@@ -292,8 +313,25 @@ class SearchEngine:
                     driver.switch_to.window(handles[0])
                 # Open Bing homepage
                 driver.get("https://www.bing.com")
-                # Random delay to mimic human behavior
-                time.sleep(random.uniform(delay_min, delay_max))
+                # Random delay to mimic human behavior (interruptible)
+                step_wait = random.uniform(delay_min, delay_max)
+                if stop_event is not None:
+                    if stop_event.wait(step_wait):
+                        self._log("Stop requested — halting search loop.")
+                        return successful
+                else:
+                    time.sleep(step_wait)
+
+                captcha_hit, captcha_reason = detect_captcha(driver)
+                if captcha_hit:
+                    self._log(
+                        f"[CAPTCHA] Security challenge detected ({captcha_reason}) — "
+                        "halting immediately without attempting to solve."
+                    )
+                    self._add_to_history(query, f"[CAPTCHA] Halted ({captcha_reason})")
+                    if stop_event is not None:
+                        stop_event.set()
+                    return successful
 
                 searches_since_break += 1
 
@@ -301,10 +339,18 @@ class SearchEngine:
                 if searches_since_break >= next_coffee_break:
 
                     if next_coffee_break > 9:
-                        pause_duration = random.uniform(45, 90)
+                        pause_duration = (
+                            behavior_profile.jitter(45, 90)
+                            if behavior_profile is not None
+                            else random.uniform(45, 90)
+                        )
                         self._log("Taking a big coffee break...")
                     else:
-                        pause_duration = random.uniform(15, 30)
+                        pause_duration = (
+                            behavior_profile.jitter(15, 30)
+                            if behavior_profile is not None
+                            else random.uniform(15, 30)
+                        )
                         self._log("Taking a quick coffee break...")
 
                     self._log(
@@ -318,7 +364,11 @@ class SearchEngine:
                     else:
                         time.sleep(pause_duration)
 
-                    next_coffee_break = self.get_coffee_break_count()
+                    next_coffee_break = (
+                        behavior_profile.next_coffee_break()
+                        if behavior_profile is not None
+                        else self.get_coffee_break_count()
+                    )
                     searches_since_break = 0
                     self._log(f"Next coffee break after {next_coffee_break} searches.")
 
@@ -328,6 +378,16 @@ class SearchEngine:
                 except NoSuchElementException:
                     if stop_event is not None and stop_event.is_set():
                         return successful
+                    captcha_hit, captcha_reason = detect_captcha(driver)
+                    if captcha_hit:
+                        self._log(
+                            f"[CAPTCHA] Security challenge detected ({captcha_reason}) — "
+                            "halting immediately without attempting to solve."
+                        )
+                        self._add_to_history(query, f"[CAPTCHA] Halted ({captcha_reason})")
+                        if stop_event is not None:
+                            stop_event.set()
+                        return successful
                     self._log(f"[WARNING] Search box not found on attempt #{i + 1} — checking internet & retrying...")
                     self._wait_for_internet(stop_event)
                     if stop_event is not None and stop_event.is_set():
@@ -335,17 +395,41 @@ class SearchEngine:
                     driver.get("https://www.bing.com")
                     time.sleep(random.uniform(3.0, 5.0))
                     search_box = driver.find_element(By.NAME, "q")
+                # Click into the search box with a natural mouse path so Bing
+                # receives real pointer/focus events (not synthetic fill).
+                try:
+                    human.click_element(search_box)
+                except Exception:
+                    pass
                 search_box.clear()
 
                 # Log the search query in log area
                 self._log(f"Search #{i + 1}: {query}")
 
-                # Type the query with human-like delays
+                # Type the query with human-like delays, then pause briefly so
+                # Bing's autosuggest/input telemetry registers before Enter.
                 human_typing(search_box, query)
+                time.sleep(random.uniform(0.5, 1.2))
                 search_box.send_keys(Keys.RETURN)  # Press Enter to search
 
                 # Wait for result to load
-                time.sleep(random.uniform(2, 4))
+                load_wait = (
+                    behavior_profile.jitter(2.0, 4.0)
+                    if behavior_profile is not None
+                    else random.uniform(2, 4)
+                )
+                time.sleep(load_wait)
+
+                captcha_hit, captcha_reason = detect_captcha(driver)
+                if captcha_hit:
+                    self._log(
+                        f"[CAPTCHA] Security challenge detected after search ({captcha_reason}) — "
+                        "halting immediately without attempting to solve."
+                    )
+                    self._add_to_history(query, f"[CAPTCHA] Halted ({captcha_reason})")
+                    if stop_event is not None:
+                        stop_event.set()
+                    return successful
 
                 tabs_config = [
                     {"name": "All", "priority": 70, "id": None},
@@ -447,6 +531,7 @@ class SearchEngine:
                 # Add to history.json
                 self._add_to_history(query, "Success")
                 successful += 1
+                consecutive_errors = 0
 
                 # Passive background check directly on the current Bing SERP
                 # (every 4 searches, while more queries remain) to detect
@@ -489,8 +574,14 @@ class SearchEngine:
             except NoSuchElementException:
                 if stop_event is not None and stop_event.is_set():
                     return successful
+                consecutive_errors += 1
                 self._log(f"[ERROR] Search box not found on attempt #{i+1}")
                 self._add_to_history(query, "[ERROR] Search box not found")
+                if consecutive_errors >= max_consecutive_errors:
+                    self._log(
+                        f"[CIRCUIT BREAKER] {consecutive_errors} consecutive search failures — halting phase safely."
+                    )
+                    break
 
             except WebDriverException as e:
                 if stop_event is not None and stop_event.is_set():
@@ -500,11 +591,11 @@ class SearchEngine:
                 if "no such window" in err_low or "target window already closed" in err_low or "invalid session id" in err_low:
                     recovered = False
                     try:
-                        handles = self.driver.window_handles
+                        handles = driver.window_handles
                         if handles:
-                            self.driver.switch_to.window(handles[-1])
-                            self.driver.get("https://www.bing.com")
-                            time.sleep(2.0)
+                            driver.switch_to.window(handles[-1])
+                            driver.get("https://www.bing.com")
+                            time.sleep(random.uniform(1.5, 3.0))
                             recovered = True
                             self._log(f"[WARNING] Active tab closed on attempt #{i+1} — recovered onto remaining tab.")
                     except Exception:
@@ -514,14 +605,31 @@ class SearchEngine:
                     self._log("[WARNING] Browser window was closed — stopping remaining searches.")
                     self._add_to_history(query, "[ERROR] Browser window closed")
                     break
+                consecutive_errors += 1
                 self._log(f"[ERROR] WebDriver error on attempt #{i+1}: {short_error}")
                 self._add_to_history(query, f"[ERROR] WebDriver Error: {short_error}")
+                if consecutive_errors >= max_consecutive_errors:
+                    self._log(
+                        f"[CIRCUIT BREAKER] {consecutive_errors} consecutive search failures — halting phase safely."
+                    )
+                    break
 
             except Exception as e:
                 if stop_event is not None and stop_event.is_set():
                     return successful
+                err_low = str(e).lower()
+                if "target page, context or browser has been closed" in err_low or "browser has been closed" in err_low:
+                    self._log("[WARNING] Browser window was closed — stopping remaining searches.")
+                    self._add_to_history(query, "[ERROR] Browser window closed")
+                    break
+                consecutive_errors += 1
                 self._log(f"[ERROR] Unknown error on attempt #{i+1}: {e}")
                 self._add_to_history(query, f"[ERROR] Unknown Error: {str(e)[:50]}")
+                if consecutive_errors >= max_consecutive_errors:
+                    self._log(
+                        f"[CIRCUIT BREAKER] {consecutive_errors} consecutive search failures — halting phase safely."
+                    )
+                    break
 
         return successful
 
@@ -1288,7 +1396,12 @@ class SearchEngine:
             self._log("Skipping visual search because Stop was requested.")
             return False
 
-        human = HumanBehavior(driver, show_cursor=True, mobile=False)
+        if getattr(driver, "engine", None) == "patchright":
+            from ..emulator.patchright_human import PatchrightHumanBehavior
+
+            human = PatchrightHumanBehavior(driver, mobile=False)
+        else:
+            human = HumanBehavior(driver, show_cursor=True, mobile=False)
         step = "opening Bing"
 
         mission_url = entry_url or REWARDS_VISUAL_SEARCH_URL
