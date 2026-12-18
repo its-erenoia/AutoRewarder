@@ -301,36 +301,109 @@ class BingMobileRunner:
             return None
         checkin_row = sorted(streak_rows[0], key=lambda item: item[0])
 
-        # Score each coin in the Check-in row for the vivid orange outer ring
+        # Score each coin in the Check-in row for the active orange outer ring
         # using top, bottom, and diagonal angles ONLY (skip 0°/180° connector line).
+        # Use step=1 and scan out to rad + 18*scale so thin (1-2px) anti-aliased
+        # rings separated from the coin by a white gap are never skipped.
         import math as _math
-        angles_deg = (45, 70, 90, 110, 135, 225, 250, 270, 290, 315)
+        angles_deg = (35, 55, 75, 90, 105, 125, 145, 215, 235, 255, 270, 285, 305, 325)
         best = None
-        best_ring_score = 0
+        best_score = 0
         for cx, cy, rad in checkin_row:
-            ring_hits = 0
+            gap_ring_hits = 0
+            vivid_ring_hits = 0
+            d_start = max(int(round(12 * scale)), int(round(rad + 2 * scale)))
+            d_end = int(round(rad + 18 * scale))
             for deg in angles_deg:
                 ang = _math.radians(deg)
                 ca, sa = _math.cos(ang), _math.sin(ang)
-                hit_this_angle = False
-                for dr in range(max(2, int(2 * scale)), max(10, int(11 * scale)) + 1, 2):
-                    rx = int(round(cx + (rad + dr) * ca))
-                    ry = int(round(cy + (rad + dr) * sa))
+                saw_white_gap = False
+                hit_gap_ring = False
+                hit_vivid_ring = False
+                for d in range(d_start, d_end + 1):
+                    rx = int(round(cx + d * ca))
+                    ry = int(round(cy + d * sa))
                     if 0 <= rx < w and 0 <= ry < h:
                         r, g, b = px[rx, ry]
-                        # Vivid orange outer ring (distinct from pale yellow fill & white card)
+                        # Vivid solid orange outer ring
                         if r > 205 and 80 <= g <= 175 and b < 75:
-                            hit_this_angle = True
+                            hit_vivid_ring = True
+                        # White/near-white gap between the coin and its outer ring
+                        if r > 225 and g > 222 and b > 212 and (r - b) < 28:
+                            saw_white_gap = True
+                        # Thin anti-aliased orange/amber outer ring beyond the white gap
+                        elif (
+                            saw_white_gap
+                            and r > 170
+                            and r > g > b
+                            and (r - b) >= 35
+                            and (r - g) >= 15
+                        ):
+                            hit_gap_ring = True
                             break
-                if hit_this_angle:
-                    ring_hits += 1
-            if ring_hits > best_ring_score:
-                best_ring_score = ring_hits
+                if hit_gap_ring:
+                    gap_ring_hits += 1
+                if hit_vivid_ring:
+                    vivid_ring_hits += 1
+
+            # Active day coin has either a clean gap-separated ring (>= 6/14 angles)
+            # or a vivid solid orange ring (>= 4/14 angles).
+            coin_score = max(
+                gap_ring_hits if gap_ring_hits >= 6 else 0,
+                vivid_ring_hits if vivid_ring_hits >= 4 else 0,
+            )
+            if coin_score > best_score:
+                best_score = coin_score
                 best = (cx, cy)
 
-        # Require a clear ring match (>= 3 of 10 non-horizontal angles) so we never
-        # tap an already-claimed Day 1 coin when today's check-in is already done.
-        return best if best_ring_score >= 3 else None
+        if best_score > 0:
+            return best
+
+        # Fallback Layer (ring-agnostic): detect an uncompleted coin (no pale-yellow
+        # completed halo) whose 'Day N' label underneath is highlighted warm/orange
+        # (completed days have halo + orange label; future days have grey label).
+        best_label_coin = None
+        best_warm_px = 0
+        min_warm_px = max(25, int(35 * scale * scale))
+        for cx, cy, rad in checkin_row:
+            halo_offsets = (
+                max(13, int(round(rad + 2 * scale))),
+                max(14, int(round(rad + 3 * scale))),
+                max(15, int(round(rad + 4 * scale))),
+                max(16, int(round(rad + 5 * scale))),
+            )
+            halo_hits = 0
+            for d in halo_offsets:
+                for dy in (-d, d):
+                    ry = cy + dy
+                    if 0 <= ry < h:
+                        r, g, b = px[cx, ry]
+                        if r > 235 and g > 215 and 155 <= b <= 205 and (r - b) >= 45:
+                            halo_hits += 1
+            if halo_hits >= 5:
+                continue  # Already-completed day
+
+            warm_label_px = 0
+            grey_label_px = 0
+            y0 = min(h, cy + int(22 * scale))
+            y1 = min(h, cy + int(52 * scale))
+            x0 = max(0, cx - int(24 * scale))
+            x1 = min(w, cx + int(24 * scale))
+            for ly in range(y0, y1):
+                for lx in range(x0, x1):
+                    r, g, b = px[lx, ly]
+                    if r > 235 and g > 235 and b > 235:
+                        continue
+                    if r > 140 and (r - b) >= 40 and r > g > b:
+                        warm_label_px += 1
+                    elif r < 180 and abs(r - b) < 25:
+                        grey_label_px += 1
+            if warm_label_px >= min_warm_px and warm_label_px > grey_label_px * 2:
+                if warm_label_px > best_warm_px:
+                    best_warm_px = warm_label_px
+                    best_label_coin = (cx, cy)
+
+        return best_label_coin
 
     def _find_nodes(self, root, patterns, clickable_only=False, package_filter=BING_PACKAGE):
         """Find XML nodes matching any substring pattern in text, content-desc, or resource-id."""
@@ -1114,7 +1187,20 @@ class BingMobileRunner:
                     checkin_done = True
                     self._sleep(random.uniform(2.5, 3.5), stop_event)
                     if not (stop_event and stop_event.is_set()):
-                        self._dismiss_checkin_popup(emu, instance_index, stop_event)
+                        dismissed = self._dismiss_checkin_popup(emu, instance_index, stop_event)
+                        # Post-tap verification: if no success modal appeared, verify
+                        # the active coin is no longer unclaimed and retry once if needed.
+                        if not dismissed:
+                            verify_img = self._capture_screenshot(emu, instance_index)
+                            still_coin = self._find_gold_checkin_coin(verify_img)
+                            if still_coin:
+                                self._log(
+                                    f"Check-in coin still active at {still_coin}; retrying tap..."
+                                )
+                                self._tap_xy(emu, instance_index, still_coin[0], still_coin[1])
+                                self._sleep(random.uniform(2.5, 3.5), stop_event)
+                                if not (stop_event and stop_event.is_set()):
+                                    self._dismiss_checkin_popup(emu, instance_index, stop_event)
                 else:
                     self._log("Check-in coin not visible (may already be claimed today).")
 
